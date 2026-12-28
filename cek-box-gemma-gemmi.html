@@ -226,7 +226,8 @@ const rateOf = (s, p) => { const k = parts(s, p).filter(x => x.qty != null && x.
 const photos = new Map(), queue = []; let busy = 0;
 const driveUrl = id => 'https://drive.google.com/file/d/' + id + '/view';
 const shared = new Map();        // salinan foto yang tersimpan di dashboard: id Drive -> {asset, key, name, area, code, i, time}
-const photo = id => photos.get(id) || photos.set(id, shared.has(id) ? {state: 'ok', url: '/_blob/' + shared.get(id).asset} : {state: 'idle'}).get(id);
+const urlOf = x => x.file || '/_blob/' + x.asset;
+const photo = id => photos.get(id) || photos.set(id, shared.has(id) ? {state: 'ok', url: urlOf(shared.get(id))} : {state: 'idle'}).get(id);
 const PHOTO_ERR = {response_too_large: 'Foto terlalu besar untuk dimuat di sini', tool_error: 'Drive menolak foto ini, cek izin akunnya', notimage: 'File ini bukan foto', decode: 'Format foto tidak didukung browser'};
 const wait = ms => new Promise(r => setTimeout(r, ms));
 function want(id) { const p = photo(id); if (p.state === 'idle' && mcp) { p.state = 'load'; queue.push(id); pump(); } }
@@ -313,15 +314,23 @@ function gallery() {             // tanpa akses sheet: foto dan nama toko saja
   $('grid').replaceChildren(...gal.map(s => { const c = el('article', 'store'), b = el('div', 'body'); b.append(el('h2', '', s.name), el('p', 'sub', [s.area && 'Area ' + s.area, s.code].filter(Boolean).join(' · '))); c.append(frame(s), b); return c; }));
 }
 let gal = [];
+function share(id, x) {
+  shared.set(id, x);
+  const p = photos.get(id);
+  if (p && p.state !== 'ok') { p.state = 'ok'; p.url = urlOf(x); repaint(id); }
+}
+const bundled = (async () => {   // salinan yang ikut terpasang bersama halaman, terbaca tanpa login
+  try { for (const x of await (await fetch('foto.json')).json()) if (/^foto\/\w+\.jpg$/.test(x.file)) share(x.id, x); } catch {}
+  gallery(); savedNote();
+})();
 (async () => {
+  await bundled;
   db = window.claude?.use ? await window.claude.use('db').catch(() => null) : null;
   if (!db) return;
   db.collection('photos').limit(1000).onSnapshot(q => {
     for (const d of q.docs) {
       const x = d.data(); if (shared.has(d.id) || !/^[\w-]+$/.test(x?.asset || '')) continue;
-      shared.set(d.id, x);
-      const p = photos.get(d.id);
-      if (p && p.state !== 'ok') { p.state = 'ok'; p.url = '/_blob/' + x.asset; repaint(d.id); }
+      share(d.id, x);
     }
     if (!q.metadata.fromCache) sharedReady = true;
     gallery(); savedNote(); backup();
