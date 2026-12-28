@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Cek box Gemma & Gemmi</title>
-<meta name="claude:search" content="Dashboard foto per toko untuk pendataan kemasan blind box Gemma dan Gemmi. Data dan foto dibaca langsung dari Google Drive dan dicek ulang tiap menit. Pilih produk Gemma, Gemmi, atau keduanya, lalu saring toko yang ada rusak, tidak rusak, display, atau tidak ada stok. Kartu foto berlatar ungu muda, klik foto untuk memperbesar. Nama lain: galeri foto toko, monitoring box rusak, store photo dashboard.">
+<meta name="claude:search" content="Dashboard foto per toko untuk pendataan kemasan blind box Gemma dan Gemmi. Data dibaca langsung dari Google Drive dan dicek ulang tiap menit; salinan foto tersimpan di halaman agar terlihat oleh semua akun. Pilih produk Gemma, Gemmi, atau keduanya, lalu saring toko yang ada rusak, tidak rusak, display, atau tidak ada stok. Kartu foto berlatar ungu muda, klik foto untuk memperbesar. Nama lain: galeri foto toko, monitoring box rusak, store photo dashboard.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&family=Figtree:wght@400;500;600;700&display=swap">
 <style>
 :root{color-scheme:light dark;
@@ -118,6 +118,7 @@ dialog :focus-visible{outline-color:#fff}
   </div>
   <div id="msg" class="msg" role="status" hidden></div>
   <p class="note" id="note" hidden></p>
+  <p class="note" id="saved" role="status" hidden></p>
   <div class="grid" id="grid"></div>
 </main>
 
@@ -224,12 +225,14 @@ const rateOf = (s, p) => { const k = parts(s, p).filter(x => x.qty != null && x.
 /* ---------- foto: dimuat saat kartu terlihat, 3 sekaligus ---------- */
 const photos = new Map(), queue = []; let busy = 0;
 const driveUrl = id => 'https://drive.google.com/file/d/' + id + '/view';
-const photo = id => photos.get(id) || photos.set(id, {state: 'idle'}).get(id);
+const shared = new Map();        // salinan foto yang tersimpan di dashboard: id Drive -> {asset, key, name, area, code, i, time}
+const photo = id => photos.get(id) || photos.set(id, shared.has(id) ? {state: 'ok', url: '/_blob/' + shared.get(id).asset} : {state: 'idle'}).get(id);
 const PHOTO_ERR = {response_too_large: 'Foto terlalu besar untuk dimuat di sini', tool_error: 'Drive menolak foto ini, cek izin akunnya', notimage: 'File ini bukan foto', decode: 'Format foto tidak didukung browser'};
 const wait = ms => new Promise(r => setTimeout(r, ms));
 function want(id) { const p = photo(id); if (p.state === 'idle' && mcp) { p.state = 'load'; queue.push(id); pump(); } }
 function pump() { while (busy < 3 && queue.length) { busy++; load(queue.shift()).finally(() => { busy--; pump(); }); } }
 async function load(id) {
+  if (photo(id).state === 'ok') return;
   const p = photo(id), get = () => mcp.callTool(DRIVE, 'download_file_content', {fileId: id}, {cache: {staleTime: 864e5, gcTime: 864e5}});
   try {
     let res;
@@ -244,9 +247,13 @@ async function load(id) {
     const k = Math.min(1, 720 / Math.min(bm.width, bm.height)), c = document.createElement('canvas');
     c.width = Math.round(bm.width * k); c.height = Math.round(bm.height * k);
     c.getContext('2d').drawImage(bm, 0, 0, c.width, c.height); bm.close();
+    if (p.state === 'ok') { bm.close(); return; }
     p.url = URL.createObjectURL(await new Promise(r => c.toBlob(r, 'image/jpeg', .82)));
     p.state = 'ok';
-  } catch (e) { p.state = 'err'; p.why = PHOTO_ERR[e?.code] || 'Foto gagal dimuat'; }
+  } catch (e) { if (p.state === 'ok') return; p.state = 'err'; p.why = PHOTO_ERR[e?.code] || 'Foto gagal dimuat'; }
+  repaint(id); backup();
+}
+function repaint(id) {
   for (const t of document.querySelectorAll('.pic[data-id="' + id + '"]')) t.replaceWith(tile(id, t.dataset.key, +t.dataset.i, +t.dataset.more));
   if ($('box').open && box.ids[box.i] === id) showBox();
 }
@@ -261,6 +268,69 @@ function tile(id, key, i, more) {
   return t;
 }
 
+/* ---------- salinan foto: pemilik menyimpan, semua yang masuk ke Claude melihat ---------- */
+let db = null, assets = null, sharedReady = false, saving = false, noStores = false, saveErr = '';
+async function shrink(blob) {
+  const bm = await createImageBitmap(blob), k = Math.min(1, 1400 / Math.max(bm.width, bm.height)), c = document.createElement('canvas');
+  c.width = Math.round(bm.width * k); c.height = Math.round(bm.height * k);
+  c.getContext('2d').drawImage(bm, 0, 0, c.width, c.height); bm.close();
+  return new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no({code: 'decode'}), 'image/jpeg', .8));
+}
+async function backup() {        // satu per satu; hanya jalan bila akun ini boleh mengunggah
+  if (!assets || !db || !sharedReady || !stores || saving || saveErr) return;
+  saving = true;
+  try {
+    for (const s of stores) for (const [i, id] of s.pics.entries()) {
+      if (shared.has(id)) continue;
+      const p = photo(id);
+      if (p.state === 'idle') { want(id); continue; }
+      if (p.state !== 'ok' || !p.blob) continue;
+      const up = await assets.upload(await shrink(p.blob)), row = {asset: up.id, key: s.key, name: s.name, area: s.area, code: s.code, i, time: +s.time || 0};
+      await db.doc('photos/' + id).set(row);
+      shared.set(id, row); savedNote();
+    }
+  } catch (e) { saveErr = e?.message || e?.code || 'gagal'; }
+  saving = false; savedNote();
+  if (!saveErr && stores?.some(s => s.pics.some(id => !shared.has(id) && photo(id).blob))) backup();
+}
+function savedNote() {
+  if (!assets || !stores) return;
+  const all = stores.flatMap(s => s.pics), n = all.filter(id => shared.has(id)).length, bad = all.filter(id => !shared.has(id) && photo(id).state === 'err').length;
+  $('saved').hidden = false;
+  $('saved').textContent = n + ' dari ' + all.length + ' foto sudah bisa dilihat semua akun' + (saveErr ? '. Penyimpanan berhenti: ' + saveErr : n === all.length ? '.' : bad && n + bad === all.length ? '. ' + bad + ' foto gagal dimuat dari Drive.' : '. Biarkan halaman ini terbuka sampai selesai.');
+}
+function gallery() {             // tanpa akses sheet: foto dan nama toko saja
+  if (stores || !noStores || !shared.size) return;
+  const m = new Map();
+  for (const [id, x] of shared) {
+    const o = m.get(x.key);
+    if (!o || x.time > o.time) m.set(x.key, {key: x.key, name: String(x.name), area: x.area, code: x.code, time: x.time, list: [[x.i, id]]});
+    else if (x.time === o.time) o.list.push([x.i, id]);
+  }
+  gal = [...m.values()].sort((a, b) => a.name.localeCompare(b.name, 'id'));
+  for (const s of gal) s.pics = s.list.sort((a, b) => a[0] - b[0]).map(x => x[1]);
+  $('head').textContent = 'Foto kemasan dari ' + gal.length + ' toko';
+  $('grid').replaceChildren(...gal.map(s => { const c = el('article', 'store'), b = el('div', 'body'); b.append(el('h2', '', s.name), el('p', 'sub', [s.area && 'Area ' + s.area, s.code].filter(Boolean).join(' · '))); c.append(frame(s), b); return c; }));
+}
+let gal = [];
+(async () => {
+  db = window.claude?.use ? await window.claude.use('db').catch(() => null) : null;
+  if (!db) return;
+  db.collection('photos').limit(1000).onSnapshot(q => {
+    for (const d of q.docs) {
+      const x = d.data(); if (shared.has(d.id) || !/^[\w-]+$/.test(x?.asset || '')) continue;
+      shared.set(d.id, x);
+      const p = photos.get(d.id);
+      if (p && p.state !== 'ok') { p.state = 'ok'; p.url = '/_blob/' + x.asset; repaint(d.id); }
+    }
+    if (!q.metadata.fromCache) sharedReady = true;
+    gallery(); savedNote(); backup();
+  }, () => {});
+  assets = await window.claude.use('assets').catch(() => null);
+  savedNote(); backup();
+})();
+setTimeout(() => { if (!stores) { noStores = true; gallery(); } }, 8000);
+
 /* ---------- menggambar ---------- */
 const LABEL = {aman: 'Tidak rusak', kosong: 'Tidak ada stok', cek: 'Display / perlu dicek'};
 function line(s, p) {
@@ -272,10 +342,14 @@ function line(s, p) {
   r.append(el('b', '', PRODUCTS[p]), v);
   return r;
 }
-function card(s) {
-  const c = el('article', 'store'), n = s.pics.length, g = el('div', 'pics n' + Math.min(n, 4));
+function frame(s) {
+  const n = s.pics.length, g = el('div', 'pics n' + Math.min(n, 4));
   if (!n) { const t = el('div', 'pic'); t.append(el('em', '', 'Toko tidak mengirim foto')); g.append(t); }
   s.pics.slice(0, 4).forEach((id, i) => g.append(tile(id, s.key, i, i === 3 ? n - 4 : 0)));
+  return g;
+}
+function card(s) {
+  const c = el('article', 'store'), n = s.pics.length, g = frame(s);
   const b = el('div', 'body'), sub = el('p', 'sub', [s.area && 'Area ' + s.area, s.code, n > 1 && n + ' foto'].filter(Boolean).join(' · '));
   if (firstKeys && !firstKeys.has(s.key + +s.time)) sub.append(el('span', 'new', 'Baru masuk'));
   const by = [s.who + (s.role ? ' (' + s.role + ')' : ''), s.time && s.time.toLocaleString('id-ID', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'})].filter(Boolean).join(', ');
@@ -348,7 +422,7 @@ function accept(rows, text, at) {
   if (text !== lastText) {
     const next = toStores(rows); lastText = text; stores = next;
     firstKeys ||= new Set(next.map(s => s.key + +s.time));
-    draw();
+    draw(); savedNote(); backup();
   }
   say(); status('Live, dicek ' + new Date(at).toLocaleTimeString('id-ID', {hour: '2-digit', minute: '2-digit', second: '2-digit'}) + ', otomatis tiap menit');
 }
@@ -358,7 +432,8 @@ async function take(res) {
   const r = await mcp.callTool(DRIVE, 'read_file_content', {fileId: SHEET}), t = r.payload?.fileContent ?? String(r.payload ?? '');   // cadangan bila isi CSV tidak ikut terkirim
   accept(parseTable(t), t, Date.now());
 }
-function fail(e) {
+function fail(e) { failed(e); if (!stores) { $('saved').hidden = true; noStores = true; gallery(); } }
+function failed(e) {
   const c = e?.code;
   if (DENY[c]) { stores = null; lastText = ''; $('grid').replaceChildren(); $('note').hidden = true; $('head').textContent = 'Foto kemasan per toko'; controls(); status('Tidak terhubung', 1); return say(...DENY[c], true); }
   if (c === 'format') { status('Format sheet berubah', 1); return say('Kolom sheet tidak dikenali', 'Halaman ini mencari kolom Nama Store, stok dan rusak Gemma, stok dan rusak Gemmi, serta Upload Photo. Cek apakah judul kolomnya berubah.', true); }
@@ -375,7 +450,7 @@ function watch() {
 async function refresh() {
   if (!mcp) return;
   $('reload').disabled = true; status('Mengambil data terbaru…');
-  try { await take(await mcp.callTool(DRIVE, 'download_file_content', CSV_ARGS, {cache: {refresh: true, staleTime: 30000, gcTime: 300000}})); for (const [id, p] of photos) if (p.state === 'err') photos.delete(id); draw(); watch(); }
+  try { await take(await mcp.callTool(DRIVE, 'download_file_content', CSV_ARGS, {cache: {refresh: true, staleTime: 30000, gcTime: 300000}})); for (const [id, p] of photos) if (p.state === 'err') photos.delete(id); saveErr = ''; draw(); watch(); backup(); }
   catch (e) { fail(e); }
   $('reload').disabled = false;
 }
@@ -385,10 +460,10 @@ const box = {ids: [], i: 0, url: ''};
 function showBox() {
   const id = box.ids[box.i], p = photo(id), s = box.s;
   if (box.url) URL.revokeObjectURL(box.url); box.url = '';
-  const t = $('bt'); t.replaceChildren(s.name, el('small', '', 'Gemma: ' + words(s.gemma) + '. Gemmi: ' + words(s.gemmi)));
+  const t = $('bt'); t.replaceChildren(s.name, el('small', '', s.gemma ? 'Gemma: ' + words(s.gemma) + '. Gemmi: ' + words(s.gemmi) : 'Area ' + s.area));
   $('bn').textContent = 'Foto ' + (box.i + 1) + ' dari ' + box.ids.length; $('bl').href = driveUrl(id);
   $('bp').disabled = box.i === 0; $('bq').disabled = box.i === box.ids.length - 1;
-  if (p.state === 'ok') { const im = el('img'); im.alt = 'Foto kemasan dari toko ' + s.name; im.src = box.url = URL.createObjectURL(p.blob); $('bv').replaceChildren(im); }
+  if (p.state === 'ok') { const im = el('img'); im.alt = 'Foto kemasan dari toko ' + s.name; im.src = p.blob ? box.url = URL.createObjectURL(p.blob) : p.url; $('bv').replaceChildren(im); }
   else { $('bv').replaceChildren(el('span', '', p.state === 'err' ? p.why : 'Memuat foto…')); want(id); }
 }
 const words = x => x.kind === 'rusak' ? (x.qty == null ? 'ada rusak' : num(x.qty) + ' rusak dari ' + num(x.stock || 0)) : LABEL[x.kind].toLowerCase();
@@ -401,7 +476,7 @@ $('q').addEventListener('input', e => { st.q = e.target.value; draw(); });
 $('area').addEventListener('change', e => { st.area = e.target.value; draw(); });
 $('sort').addEventListener('change', e => { st.sort = e.target.value; draw(); });
 $('reload').addEventListener('click', refresh);
-$('grid').addEventListener('click', e => { const b = e.target.closest('button.pic'); if (!b) return; box.s = stores.find(s => s.key === b.dataset.key); box.ids = box.s.pics; box.i = +b.dataset.i; $('box').showModal(); showBox(); });
+$('grid').addEventListener('click', e => { const b = e.target.closest('button.pic'); if (!b) return; box.s = (stores || gal).find(s => s.key === b.dataset.key); box.ids = box.s.pics; box.i = +b.dataset.i; $('box').showModal(); showBox(); });
 $('bx').addEventListener('click', () => $('box').close());
 $('bp').addEventListener('click', () => step(-1));
 $('bq').addEventListener('click', () => step(1));
@@ -415,6 +490,7 @@ $('grid').replaceChildren(...Array.from({length: 8}, () => el('div', 'sk')));
   if (mcp) return refresh();
   $('grid').replaceChildren(); $('reload').disabled = true; status('Tidak terhubung', 1);
   say('Data langsung tidak tersedia di tampilan ini', 'Halaman ini membaca sheet dan foto lewat koneksi Google Drive di akun Claude Anda. Buka di claude.ai dengan akun yang sudah menghubungkan Google Drive.');
+  noStores = true; gallery();
 })();
 }
 </script>
