@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Cek box Gemma & Gemmi</title>
-<meta name="claude:search" content="Dashboard foto per toko untuk pendataan kemasan blind box Gemma dan Gemmi. Data dibaca langsung dari Google Drive dan dicek ulang tiap menit; salinan foto tersimpan di halaman agar terlihat oleh semua akun. Pilih produk Gemma, Gemmi, atau keduanya, lalu saring toko yang ada rusak, tidak rusak, display, atau tidak ada stok. Kartu foto berlatar ungu muda, klik foto untuk memperbesar. Nama lain: galeri foto toko, monitoring box rusak, store photo dashboard.">
+<meta name="claude:search" content="Dashboard foto per toko untuk pendataan kemasan blind box Gemma dan Gemmi. Data dibaca langsung dari Google Drive dan dicek ulang tiap menit; salinan foto dan rekap tersimpan di halaman agar terlihat oleh semua akun. Pilih produk Gemma, Gemmi, atau keduanya, lalu saring toko yang ada rusak, tidak rusak, display, atau tidak ada stok. Kartu foto berlatar ungu muda, klik foto untuk memperbesar. Nama lain: galeri foto toko, monitoring box rusak, store photo dashboard.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&family=Figtree:wght@400;500;600;700&display=swap">
 <style>
 :root{color-scheme:light dark;
@@ -300,7 +300,13 @@ function savedNote() {
   $('saved').hidden = false;
   $('saved').textContent = n + ' dari ' + all.length + ' foto sudah bisa dilihat semua akun' + (saveErr ? '. Penyimpanan berhenti: ' + saveErr : n === all.length ? '.' : bad && n + bad === all.length ? '. ' + bad + ' foto gagal dimuat dari Drive.' : '. Biarkan halaman ini terbuka sampai selesai.');
 }
-function gallery() {             // tanpa akses sheet: foto dan nama toko saja
+let snap = null, isSnap = false;
+function gallery() {             // tanpa akses sheet: rekap terakhir yang terpasang; bila tidak ada, foto dan nama toko saja
+  if (!stores && snap) {
+    stores = toStores(parseCsv(snap.csv)); isSnap = true; lastText = ''; draw(); say();
+    status('Rekap per ' + new Date(snap.at).toLocaleString('id-ID', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'}), 0);
+    return;
+  }
   if (stores || !noStores || !shared.size) return;
   const m = new Map();
   for (const [id, x] of shared) {
@@ -321,6 +327,7 @@ function share(id, x) {
 }
 const bundled = (async () => {   // salinan yang ikut terpasang bersama halaman, terbaca tanpa login
   try { for (const x of await (await fetch('foto.json')).json()) if (/^foto\/\w+\.jpg$/.test(x.file)) share(x.id, x); } catch {}
+  try { snap = await (await fetch('rekap.json')).json(); } catch {}
   gallery(); savedNote();
 })();
 (async () => {
@@ -429,7 +436,7 @@ function say(title, text, retry) {
 function status(text, off) { $('stamp').textContent = text; $('live').classList.toggle('off', !!off); }
 function accept(rows, text, at) {
   if (text !== lastText) {
-    const next = toStores(rows); lastText = text; stores = next;
+    const next = toStores(rows); lastText = text; stores = next; isSnap = false;
     firstKeys ||= new Set(next.map(s => s.key + +s.time));
     draw(); savedNote(); backup();
   }
@@ -441,7 +448,7 @@ async function take(res) {
   const r = await mcp.callTool(DRIVE, 'read_file_content', {fileId: SHEET}), t = r.payload?.fileContent ?? String(r.payload ?? '');   // cadangan bila isi CSV tidak ikut terkirim
   accept(parseTable(t), t, Date.now());
 }
-function fail(e) { failed(e); if (!stores) { $('saved').hidden = true; noStores = true; gallery(); } }
+function fail(e) { if (isSnap) { stores = null; isSnap = false; } failed(e); if (!stores) { $('saved').hidden = true; noStores = true; gallery(); } }
 function failed(e) {
   const c = e?.code;
   if (DENY[c]) { stores = null; lastText = ''; $('grid').replaceChildren(); $('note').hidden = true; $('head').textContent = 'Foto kemasan per toko'; controls(); status('Tidak terhubung', 1); return say(...DENY[c], true); }
@@ -497,8 +504,9 @@ $('grid').replaceChildren(...Array.from({length: 8}, () => el('div', 'sk')));
 (async () => {
   mcp = window.claude?.use ? await window.claude.use('mcp').catch(() => null) : null;
   if (mcp) return refresh();
-  $('grid').replaceChildren(); $('reload').disabled = true; status('Tidak terhubung', 1);
+  await bundled; $('grid').replaceChildren(); $('reload').disabled = true; status('Tidak terhubung', 1);
   say('Data langsung tidak tersedia di tampilan ini', 'Halaman ini membaca sheet dan foto lewat koneksi Google Drive di akun Claude Anda. Buka di claude.ai dengan akun yang sudah menghubungkan Google Drive.');
+  if (isSnap) { stores = null; isSnap = false; }
   noStores = true; gallery();
 })();
 }
